@@ -29,6 +29,15 @@ See [documentation/setup.md](documentation/setup.md) for the verified toolchain
 and [documentation/architecture.md](documentation/architecture.md) for the
 coordinate and component design.
 
+The [roadmap](documentation/roadmap.md) sets the next milestone as one
+confirmed, inspectable single-drone mission in SITL. A small operator UI in
+this repository follows the mission-plan format; simulated perception and
+adaptive planning come next. Two-drone cooperation is the first step toward
+a longer-term network in which drones share observations and divide work.
+The roadmap also records five candidate research and commercial directions:
+uncertainty-aware safety, tracking through occlusion, inspection data quality,
+thin-obstacle detection, and coordinated handoffs.
+
 Python source lives under `src/flight`, `src/control`, and `src/voice`. The
 `src/cv` and `src/rl` packages remain placeholders. Tests are under `tests/`.
 

@@ -34,6 +34,8 @@ The implementation uses these small components:
 - `src/flight/circle_centripetal.py`: radial entry followed by a center-facing
   circle centered on the airborne start.
 - `src/flight/circle.py`: the same centered path while holding starting yaw.
+- `src/flight/linear_move.py`: straight relative movement from fresh measured
+  position and yaw.
 - `src/flight/px4_offboard_adapter.py`: the only MAVSDK/PX4 import boundary.
 - `src/flight/run_sitl.py`: wall-clock execution, action ordering, landing,
   and cleanup.
@@ -47,6 +49,25 @@ The implementation uses these small components:
   `src/voice/run_voice.py`: streaming speech detection, phrase-level local
   transcription, and the confirmed voice interface.
 - `src/cv` and `src/rl`: importable placeholders for later work.
+
+## Planned mission boundary
+
+The next layer will separate a user request, an inspectable mission plan, and
+its execution. A deterministic planner will turn a supported request into
+ordered, validated steps using the existing command types. The executor will
+run those steps through `FlightSession`, check fresh measured state at each
+transition, and record planned and observed outcomes. One user confirmation
+will authorize the displayed plan as a whole; direct landing and link-loss
+handling must remain available throughout execution.
+
+The first mission uses one drone and a known circle center at the measured
+airborne start. It will not infer the location of a person or command a camera.
+The plan and event records should carry an explicit vehicle ID for later
+multi-drone use, without adding fleet coordination to the single-drone
+milestone. A small operator UI will consume these same plan and event records
+after the format is stable; the CLI remains supported. Camera perception,
+target uncertainty, obstacle mapping, and adaptive path planning follow in
+separate milestones. See [the roadmap](roadmap.md).
 
 ## Local frame conventions
 
@@ -161,7 +182,8 @@ separate action.
 
 Interactive keyboard text and voice transcripts instead pass through the same
 `control.parser.parse_command` function. It produces `TakeoffCommand`,
-`CircleCommand`, `LandCommand`, and non-flight commands with validated values.
+`CircleCommand`, `MoveCommand`, `LandCommand`, and non-flight commands with
+validated values.
 `FlightSession` owns one MAVSDK connection, enforces landed/airborne command
 order, records command events, and attempts landing on cancellation, failure,
 disconnect, or exit. Spoken commands require a keyboard `Y` confirmation
