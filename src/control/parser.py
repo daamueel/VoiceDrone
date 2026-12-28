@@ -16,10 +16,11 @@ from .commands import (
     StatusCommand,
     TakeoffCommand,
 )
+from .mission_request import MissionRequest
 
 
 class CommandParseError(ValueError):
-    """Raised when text cannot be mapped to exactly one supported command."""
+    """Raised when text cannot be mapped to a supported command or mission."""
 
 
 _TOKEN_PATTERN = re.compile(
@@ -70,11 +71,14 @@ def _tokens(text: str) -> list[str]:
     if not isinstance(text, str) or not text.strip():
         raise CommandParseError("command is empty")
     normalized = re.sub(r"(?<=[a-z0-9])-(?=[a-z])", " ", text.casefold())
-    return [
+    tokens = [
         token
         for token in _TOKEN_PATTERN.findall(normalized)
         if token not in _IGNORED_PUNCTUATION
     ]
+    if not tokens:
+        raise CommandParseError("command is empty")
+    return tokens
 
 
 def _parse_under_thousand(words: list[str]) -> int:
@@ -202,6 +206,24 @@ def _collapse_circle_phrases(tokens: list[str]) -> list[str]:
     return collapsed
 
 
+def _circle_radius(tokens: list[str]) -> float:
+    if not tokens:
+        return CircleCommand().radius_m
+    if tokens[0] == "radius":
+        return _parse_measurement(tokens[1:], name="circle radius")
+    if tokens[-1] == "radius":
+        return _parse_measurement(tokens[:-1], name="circle radius")
+
+    # A numbered circle without "radius" describes its full width.
+    if tokens[0] == "diameter":
+        tokens = tokens[1:]
+    elif tokens[-2:] == ["in", "diameter"]:
+        tokens = tokens[:-2]
+    elif tokens[-1] in {"wide", "across"}:
+        tokens = tokens[:-1]
+    return _parse_measurement(tokens, name="circle diameter") / 2
+
+
 def _circle(tokens: list[str]) -> CircleCommand:
     tokens = _collapse_circle_phrases(tokens)
     circle_count = tokens.count("circle")
@@ -245,24 +267,7 @@ def _circle(tokens: list[str]) -> CircleCommand:
         "clockwise",
         "counterclockwise",
     }
-    remainder = [token for token in tokens if token not in structural]
-    if not remainder:
-        radius = CircleCommand().radius_m
-    elif remainder[0] == "radius":
-        radius = _parse_measurement(remainder[1:], name="circle radius")
-    elif remainder[-1] == "radius":
-        radius = _parse_measurement(remainder[:-1], name="circle radius")
-    else:
-        # A numbered circle without "radius" describes its full width.
-        diameter_tokens = remainder
-        if diameter_tokens[0] == "diameter":
-            diameter_tokens = diameter_tokens[1:]
-        elif diameter_tokens[-2:] == ["in", "diameter"]:
-            diameter_tokens = diameter_tokens[:-2]
-        elif diameter_tokens[-1] in {"wide", "across"}:
-            diameter_tokens = diameter_tokens[:-1]
-        diameter = _parse_measurement(diameter_tokens, name="circle diameter")
-        radius = diameter / 2
+    radius = _circle_radius([token for token in tokens if token not in structural])
 
     try:
         return CircleCommand(
@@ -272,6 +277,52 @@ def _circle(tokens: list[str]) -> CircleCommand:
         )
     except ValueError as error:
         raise CommandParseError(str(error)) from error
+
+
+def parse_mission_request(text: str) -> MissionRequest:
+    """Parse ``mission [takeoff to <altitude> then] [<direction>] <circle>``.
+
+    The circle clause is ``circle [<size>]`` or ``<size> circle``. Landing is
+    implicit. Size uses the same radius and diameter conventions as a command.
+    """
+    tokens = _tokens(text)
+    if tokens[0] != "mission":
+        raise CommandParseError("mission request must begin with 'mission'")
+
+    circle_tokens = tokens[1:]
+    takeoff = TakeoffCommand()
+    if "then" in circle_tokens:
+        separator = circle_tokens.index("then")
+        takeoff_tokens = circle_tokens[:separator]
+        if not (
+            takeoff_tokens[:2] == ["takeoff", "to"]
+            or takeoff_tokens[:3] == ["take", "off", "to"]
+        ):
+            raise CommandParseError("use 'mission takeoff to <altitude> then circle'")
+        takeoff = _takeoff(takeoff_tokens)
+        circle_tokens = circle_tokens[separator + 1 :]
+
+    circle_tokens = _collapse_circle_phrases(circle_tokens)
+    direction = Direction.CLOCKWISE
+    if circle_tokens and circle_tokens[0] in ("clockwise", "counterclockwise"):
+        direction = Direction(circle_tokens[0])
+        circle_tokens = circle_tokens[1:]
+
+    if not circle_tokens or circle_tokens.count("circle") != 1:
+        raise CommandParseError("mission requires exactly one circle")
+    if circle_tokens[0] == "circle":
+        size_tokens = circle_tokens[1:]
+    elif circle_tokens[-1] == "circle":
+        size_tokens = circle_tokens[:-1]
+    else:
+        raise CommandParseError("put the circle size before or after 'circle'")
+
+    radius = _circle_radius(size_tokens)
+    try:
+        circle = CircleCommand(radius_m=radius, direction=direction)
+    except ValueError as error:
+        raise CommandParseError(str(error)) from error
+    return MissionRequest(source_text=text, takeoff=takeoff, circle=circle)
 
 
 def parse_command(text: str) -> Command:
