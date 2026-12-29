@@ -40,6 +40,20 @@ def _matches(expected: MissionState, observed: FlightObservation) -> bool:
     return observed.landed_state is LandedState.IN_AIR and observed.armed is True
 
 
+def _record_plan(plan: MissionPlan) -> dict[str, object]:
+    recorded = asdict(plan)
+    for step, entry in zip(plan.steps, recorded["steps"], strict=True):
+        entry["action"] = type(step.command).__name__
+        if isinstance(step.command, CircleCommand):
+            entry["command"].update(
+                speed_m_s=step.command.speed_m_s,
+                angular_velocity_rad_s=step.command.angular_velocity_rad_s,
+                duration_s=step.command.duration_s,
+                revolutions=1,
+            )
+    return recorded
+
+
 async def _watch_land_key(
     flight: Coroutine[object, object, None], key_fn: Callable[[], str | None],
 ) -> None:
@@ -61,6 +75,29 @@ async def _watch_land_key(
 class MissionExecutor:
     def __init__(self, session: FlightSession) -> None:
         self.session = session
+
+    def _artifact_paths(self) -> dict[str, str | None]:
+        session = self.session
+        return {
+            "telemetry_csv": str(session.log.path) if session.log is not None else None,
+            "command_record": str(session.record_path) if session.record_path is not None else None,
+        }
+
+    async def check_admission(self, plan: MissionPlan) -> MissionResult | None:
+        """Check the starting state before offering keyboard confirmation."""
+        observed = await self.session.refresh_observation(require_reference=True)
+        if not observed.landed_and_disarmed:
+            reason = "mission requires fresh telemetry showing landed and disarmed"
+        elif observed.reference is None:
+            reason = "mission requires fresh position and heading"
+        else:
+            return None
+        self.session.record_mission_event(
+            "mission_preview_rejected", mission_id=uuid4().hex, vehicle_id=plan.vehicle_id,
+            source_text=plan.source_text, plan=_record_plan(plan), confirmation=None,
+            reason=reason, final_state=_record_state(observed), **self._artifact_paths(),
+        )
+        return MissionResult("rejected", observed, reason)
 
     async def execute(
         self, plan: MissionPlan, *, confirmed: bool,
@@ -103,9 +140,7 @@ class MissionExecutor:
             return None
 
         record(
-            "mission_requested", source_text=plan.source_text,
-            telemetry_csv=str(session.log.path) if session.log is not None else None,
-            command_record=str(session.record_path) if session.record_path is not None else None,
+            "mission_requested", source_text=plan.source_text, **self._artifact_paths(),
         )
         try:
             expected = build_mission_plan(
@@ -120,17 +155,7 @@ class MissionExecutor:
 
         # Use the validated values for both event records and flight commands.
         plan = expected
-        recorded_plan = asdict(plan)
-        for step, entry in zip(plan.steps, recorded_plan["steps"], strict=True):
-            entry["action"] = type(step.command).__name__
-            if isinstance(step.command, CircleCommand):
-                entry["command"].update(
-                    speed_m_s=step.command.speed_m_s,
-                    angular_velocity_rad_s=step.command.angular_velocity_rad_s,
-                    duration_s=step.command.duration_s,
-                    revolutions=1,
-                )
-        record("mission_plan", plan=recorded_plan)
+        record("mission_plan", plan=_record_plan(plan))
         record("mission_confirmation", accepted=confirmed is True)
         if confirmed is not True:
             return finish("skipped", "keyboard confirmation was not given")

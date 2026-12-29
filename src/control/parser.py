@@ -285,7 +285,10 @@ def parse_mission_request(text: str) -> MissionRequest:
     The circle clause is ``circle [<size>]`` or ``<size> circle``. Landing is
     implicit. Size uses the same radius and diameter conventions as a command.
     """
-    tokens = _tokens(text)
+    return _parse_mission_request(text, _tokens(text))
+
+
+def _parse_mission_request(text: str, tokens: list[str]) -> MissionRequest:
     if tokens[0] != "mission":
         raise CommandParseError("mission request must begin with 'mission'")
 
@@ -328,7 +331,18 @@ def parse_mission_request(text: str) -> MissionRequest:
 def parse_command(text: str) -> Command:
     """Parse text into one validated command without guessing intent."""
 
+    return _parse_command(_tokens(text))
+
+
+def parse_operator_input(text: str) -> Command | MissionRequest:
+    """Route the normalized mission prefix at the operator input boundary."""
     tokens = _tokens(text)
+    if tokens[0] == "mission":
+        return _parse_mission_request(text, tokens)
+    return _parse_command(tokens)
+
+
+def _parse_command(tokens: list[str]) -> Command:
     if tokens[0] in {"takeoff", "take"}:
         return _takeoff(tokens)
     if "circle" in tokens or "centripetal" in tokens:
