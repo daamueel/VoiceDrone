@@ -22,7 +22,7 @@ from flight.run_sitl import (
 )
 from flight.sitl_log import SitlLogger
 from flight.takeoff import Takeoff
-from flight.trajectory import TrajectoryPoint
+from flight.trajectory import FlightObservation, LandedState, TrajectoryPoint, VehicleState
 
 from .commands import (
     CircleBehavior,
@@ -37,9 +37,11 @@ from .commands import (
     StatusCommand,
     TakeoffCommand,
 )
+from .mission_plan import DEFAULT_VEHICLE_ID
 
 
 SITL_CONNECTION = "udpin://0.0.0.0:14540"
+LANDING_TIMEOUT_S = 30.0
 
 
 class CommandRejected(ValueError):
@@ -54,6 +56,8 @@ class FlightResult:
 
 class FlightSession:
     """Own the connection, telemetry log, action order, and emergency cleanup."""
+
+    vehicle_id = DEFAULT_VEHICLE_ID
 
     def __init__(
         self,
@@ -72,10 +76,12 @@ class FlightSession:
         self.record_path: Path | None = None
         self.connected = False
         self.connection_lost = False
-        self.airborne = False
+        self._sitl_verified = False
+        self._arm_requested = False
         self.command: TrajectoryPoint | None = None
         self.ground_down_m: float | None = None
         self._connection_task: asyncio.Task[None] | None = None
+        self._landing_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> "FlightSession":
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -95,6 +101,7 @@ class FlightSession:
             self._record("sitl_verified", airframe=4001, gazebo_bridge=True)
             await self.adapter.configure_link_loss_failsafe()
             self._record("failsafe_configured", offboard_loss="land", data_link_loss="land")
+            self._sitl_verified = True
             self._record("connected")
             if hasattr(self.adapter, "wait_until_disconnected"):
                 owner = asyncio.current_task()
@@ -139,21 +146,47 @@ class FlightSession:
     def record_voice_confirmation(self, accepted: bool) -> None:
         self._record("voice_confirmation", accepted=accepted)
 
-    def _is_airborne(self) -> bool:
-        state = self.adapter.state()
-        return self.airborne or state.armed
+    def record_mission_event(self, event: str, **details: object) -> None:
+        self._record(event, input_type=self.input_type, **details)
 
-    async def execute(self, command: Command) -> FlightResult:
+    @property
+    def arm_requested(self) -> bool:
+        """An arm request may have reached PX4 even if its caller was cancelled."""
+        return self._arm_requested
+
+    def observe_vehicle(self, *, since: float = 0.0) -> FlightObservation:
+        if not self.connected or self.connection_lost:
+            return FlightObservation()
+        return self.adapter.observation(since=since)
+
+    async def refresh_observation(self, *, require_reference: bool) -> FlightObservation:
+        if not self.connected or self.connection_lost:
+            return FlightObservation()
+        observed = await self.adapter.next_observation(require_reference=require_reference)
+        return FlightObservation() if self.connection_lost else observed
+
+    def _is_airborne(self) -> bool:
+        return (
+            self._arm_requested
+            or self.adapter.state().armed
+            or self.observe_vehicle().landed_state in (
+                LandedState.IN_AIR, LandedState.TAKING_OFF, LandedState.LANDING,
+            )
+        )
+
+    async def execute(
+        self, command: Command, *, reference: VehicleState | None = None,
+    ) -> FlightResult:
         self._record("requested", command=type(command).__name__, parameters=asdict(command))
         try:
             if isinstance(command, TakeoffCommand):
                 if self._is_airborne():
                     raise CommandRejected("takeoff is unavailable while already airborne")
-                result = await self._takeoff(command)
+                result = await self._takeoff(command, reference)
             elif isinstance(command, CircleCommand):
                 if not self._is_airborne():
                     raise CommandRejected("circle is unavailable while landed")
-                result = await self._circle(command)
+                result = await self._circle(command, reference)
             elif isinstance(command, MoveCommand):
                 if not self._is_airborne():
                     raise CommandRejected(f"{command.direction.value} is unavailable while landed")
@@ -161,7 +194,9 @@ class FlightSession:
             elif isinstance(command, LandCommand):
                 if not self._is_airborne():
                     raise CommandRejected("land is unavailable while already landed")
-                await self._land()
+                await self.land_if_needed()
+                if not self.observe_vehicle().landed_and_disarmed:
+                    raise RuntimeError("landing and disarm could not be confirmed")
                 result = FlightResult("landing complete: vehicle disarmed")
             elif isinstance(command, StatusCommand):
                 state = self.adapter.state()
@@ -190,29 +225,38 @@ class FlightSession:
         self._record("completed", message=result.message)
         return result
 
-    async def _takeoff(self, command: TakeoffCommand) -> FlightResult:
+    async def _takeoff(
+        self, command: TakeoffCommand, observed_reference: VehicleState | None,
+    ) -> FlightResult:
         assert self.log is not None
         behavior = Takeoff(target_altitude=command.altitude_m)
-        reference = self.adapter.state()
+        reference = observed_reference if observed_reference is not None else self.adapter.state()
         self.ground_down_m = reference.down_m
         self.command = behavior.point_at(0.0, reference)
         await self.adapter.send(self.command)
+        if observed_reference is not None:
+            current = self.observe_vehicle()
+            if not current.landed_and_disarmed or current.reference is None:
+                raise CommandRejected("vehicle state changed before mission arming")
+        self._landing_task = None
+        self._arm_requested = True
         await self.adapter.arm()
-        self.airborne = True
         await self.adapter.start_offboard()
         self.command = await execute_takeoff(
             self.adapter, self.log, behavior, reference, 1.0, 15.0
         )
         return FlightResult(f"takeoff settled at {command.altitude_m:.3f} m")
 
-    async def _circle(self, command: CircleCommand) -> FlightResult:
+    async def _circle(
+        self, command: CircleCommand, observed_reference: VehicleState | None,
+    ) -> FlightResult:
         assert self.log is not None
         options = dict(
             radius=command.radius_m,
             speed=command.speed_m_s,
             angular_velocity=command.angular_velocity_rad_s,
         )
-        reference = self.adapter.state()
+        reference = observed_reference if observed_reference is not None else self.adapter.state()
         if command.behavior is CircleBehavior.SIDE:
             behavior = CircleSide(**options)
             self.command = behavior.point_at(0.0, reference)
@@ -295,47 +339,79 @@ class FlightSession:
                 raise TimeoutError(f"{command.direction.value} did not settle")
             await asyncio.sleep(0.05)
 
+    async def land_if_needed(self, *, wait_through_cancellation: bool = False) -> None:
+        """Share one landing attempt per flight across normal landing and cleanup."""
+        if self._landing_task is None and self._sitl_verified and self._is_airborne():
+            self._landing_task = asyncio.create_task(self._land())
+        landing = self._landing_task
+        if landing is None:
+            return
+        while not landing.done():
+            try:
+                await asyncio.shield(landing)
+            except asyncio.CancelledError:
+                if not wait_through_cancellation:
+                    raise
+        landing.result()
+
     async def _land(self) -> None:
         assert self.log is not None
-        await self.adapter.stop_offboard()
-        await self.adapter.land()
-        start = time.monotonic()
-        while self.adapter.state().armed:
-            if self.command is not None:
-                self.log.write(time.monotonic() - start, "landing", self.command, self.adapter.state())
-            if time.monotonic() - start > 30.0:
-                raise TimeoutError("landing did not disarm within 30 seconds")
-            await asyncio.sleep(0.1)
-        await self.adapter.wait_until_disarmed(timeout_s=5.0)
-        if self.command is not None:
-            self.log.write(time.monotonic() - start, "landing", self.command, self.adapter.state())
-        self.airborne = False
+        try:
+            current = self.observe_vehicle()
+            already_landing = (
+                current.landed_state is LandedState.LANDING or current.flight_mode == "LAND"
+            )
+            stop_error = None
+            if not already_landing:
+                try:
+                    await asyncio.wait_for(self.adapter.stop_offboard(), timeout=3.0)
+                except Exception as error:
+                    stop_error = error
+            started = time.monotonic()
+            if not already_landing:
+                try:
+                    await asyncio.wait_for(self.adapter.land(), timeout=5.0)
+                finally:
+                    if stop_error is not None:
+                        self._record("stop_offboard_failed", error=repr(stop_error))
+            while True:
+                elapsed = time.monotonic() - started
+                if self.command is not None:
+                    self.log.write(elapsed, "landing", self.command, self.adapter.state())
+                if self.connection_lost:
+                    raise ConnectionError("PX4 SITL connection lost during landing")
+                if self.observe_vehicle(since=started).landed_and_disarmed:
+                    self._arm_requested = False
+                    return
+                if elapsed > LANDING_TIMEOUT_S:
+                    raise TimeoutError(
+                        f"landing and disarm were not observed within {LANDING_TIMEOUT_S:g} seconds"
+                    )
+                await asyncio.sleep(0.1)
+        except Exception as error:
+            self._record("landing_unconfirmed", reason=str(error))
+            raise
 
     async def close(self) -> None:
-        if self._connection_task is not None:
-            self._connection_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._connection_task
-            self._connection_task = None
         try:
-            if self.connected and self._is_airborne():
-                self._record("cleanup_landing")
-                landing = asyncio.create_task(self._land())
+            if self.connected and self._sitl_verified:
+                cleanup_started_landing = self._landing_task is None and self._is_airborne()
                 try:
-                    while not landing.done():
-                        try:
-                            await asyncio.shield(landing)
-                        except asyncio.CancelledError:
-                            # A second interrupt must not abandon a landing
-                            # already in progress.
-                            continue
-                    await landing
-                except BaseException as error:
+                    try:
+                        if cleanup_started_landing:
+                            self._record("cleanup_landing")
+                    finally:
+                        await self.land_if_needed(wait_through_cancellation=True)
+                except Exception as error:
                     self._record("cleanup_failed", error=repr(error))
-                    if not self.connection_lost:
+                    if cleanup_started_landing and not self.connection_lost:
                         raise
-                    self._record("landing_unconfirmed", reason="connection lost")
         finally:
+            if self._connection_task is not None:
+                self._connection_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._connection_task
+                self._connection_task = None
             try:
                 await self.adapter.close()
             finally:

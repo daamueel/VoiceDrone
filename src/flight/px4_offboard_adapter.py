@@ -6,12 +6,16 @@ from importlib.resources import files
 import math
 import os
 import subprocess
+import time
 from typing import Any
 
 from mavsdk import System
 from mavsdk.offboard import OffboardError, PositionNedYaw
 
-from .trajectory import TrajectoryPoint, VehicleState
+from .trajectory import FlightObservation, LandedState, TrajectoryPoint, VehicleState
+
+
+MAX_TELEMETRY_AGE_S = 2.5
 
 
 class _SessionSystem(System):
@@ -49,6 +53,8 @@ class PX4OffboardAdapter:
         self.connection_url = connection_url
         self._drone = _SessionSystem()
         self._state = VehicleState(0.0, 0.0, 0.0)
+        self._landed_state: LandedState | None = None
+        self._received_at: dict[str, float] = {}
         self._position_ready = asyncio.Event()
         self._attitude_ready = asyncio.Event()
         self._angular_velocity_ready = asyncio.Event()
@@ -69,11 +75,8 @@ class PX4OffboardAdapter:
     async def wait_until_disconnected(self) -> None:
         """Observe a lost MAVSDK system connection during a session."""
 
-        seen_connected = False
         async for state in self._drone.core.connection_state():
-            if state.is_connected:
-                seen_connected = True
-            elif seen_connected:
+            if not state.is_connected:
                 return
 
     async def wait_until_ready(self, timeout_s: float = 30.0) -> None:
@@ -93,6 +96,7 @@ class PX4OffboardAdapter:
             asyncio.create_task(self._watch_angular_velocity()),
             asyncio.create_task(self._watch_flight_mode()),
             asyncio.create_task(self._watch_armed()),
+            asyncio.create_task(self._watch_landed_state()),
         ]
         await asyncio.wait_for(
             asyncio.gather(
@@ -107,6 +111,40 @@ class PX4OffboardAdapter:
 
     def state(self) -> VehicleState:
         return self._state
+
+    def observation(self, *, since: float = 0.0) -> FlightObservation:
+        cutoff = max(since, time.monotonic() - MAX_TELEMETRY_AGE_S)
+
+        def fresh(field: str) -> bool:
+            received = self._received_at.get(field)
+            return received is not None and received >= cutoff
+
+        state = self._state
+        has_reference = fresh("north_m") and fresh("yaw_rad") and all(
+            math.isfinite(value) for value in (state.north_m, state.east_m, state.down_m, state.yaw_rad)
+        )
+        return FlightObservation(
+            armed=state.armed if fresh("armed") else None,
+            landed_state=self._landed_state if fresh("landed_state") else None,
+            flight_mode=state.flight_mode if fresh("flight_mode") else None,
+            reference=state if has_reference else None,
+        )
+
+    async def next_observation(self, *, require_reference: bool) -> FlightObservation:
+        """Wait briefly for telemetry received after this check began."""
+        started = time.monotonic()
+        while True:
+            observed = self.observation(since=started)
+            if (
+                observed.armed is not None
+                and observed.landed_state is not None
+                and observed.flight_mode is not None
+                and (not require_reference or observed.reference is not None)
+            ):
+                return observed
+            if time.monotonic() - started >= MAX_TELEMETRY_AGE_S:
+                return observed
+            await asyncio.sleep(0.05)
 
     async def arm(self) -> None:
         await self._drone.action.arm()
@@ -192,6 +230,8 @@ class PX4OffboardAdapter:
     def _replace(self, **changes: Any) -> None:
         values = self._state.__dict__ | changes
         self._state = VehicleState(**values)
+        received = time.monotonic()
+        self._received_at.update(dict.fromkeys(changes, received))
 
     async def _watch_position(self) -> None:
         async for value in self._drone.telemetry.position_velocity_ned():
@@ -225,3 +265,8 @@ class PX4OffboardAdapter:
         async for value in self._drone.telemetry.armed():
             self._replace(armed=value)
             self._armed_ready.set()
+
+    async def _watch_landed_state(self) -> None:
+        async for value in self._drone.telemetry.landed_state():
+            self._landed_state = LandedState.__members__.get(value.name)
+            self._received_at["landed_state"] = time.monotonic()

@@ -11,7 +11,7 @@ import pytest
 
 from control.commands import CircleCommand, LandCommand, MoveCommand, MoveDirection, StatusCommand, TakeoffCommand
 from control.session import CommandRejected, FlightSession
-from flight.trajectory import TrajectoryPoint, VehicleState
+from flight.trajectory import FlightObservation, LandedState, TrajectoryPoint, VehicleState
 from flight.px4_offboard_adapter import PX4OffboardAdapter, _SessionSystem
 
 
@@ -19,6 +19,7 @@ class FakeAdapter:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.measured = VehicleState(0.0, 0.0, 0.0)
+        self.landed_state = LandedState.ON_GROUND
 
     async def connect(self) -> None:
         self.calls.append("connect")
@@ -35,6 +36,14 @@ class FakeAdapter:
     def state(self) -> VehicleState:
         return self.measured
 
+    def observation(self, *, since: float = 0.0) -> FlightObservation:
+        return FlightObservation(
+            self.measured.armed, self.landed_state, self.measured.flight_mode, self.measured,
+        )
+
+    async def next_observation(self, *, require_reference: bool) -> FlightObservation:
+        return self.observation()
+
     async def send(self, _: TrajectoryPoint) -> None:
         self.calls.append("send")
 
@@ -44,16 +53,16 @@ class FakeAdapter:
 
     async def start_offboard(self) -> None:
         self.calls.append("start_offboard")
+        self.measured = replace(self.measured, flight_mode="OFFBOARD")
+        self.landed_state = LandedState.IN_AIR
 
     async def stop_offboard(self) -> None:
         self.calls.append("stop_offboard")
 
     async def land(self) -> None:
         self.calls.append("land")
-        self.measured = replace(self.measured, armed=False)
-
-    async def wait_until_disarmed(self, timeout_s: float) -> None:
-        self.calls.append("disarmed")
+        self.measured = replace(self.measured, armed=False, flight_mode="LAND")
+        self.landed_state = LandedState.ON_GROUND
 
     async def close(self) -> None:
         self.calls.append("close")
@@ -107,7 +116,7 @@ def test_exit_while_airborne_lands_before_close(tmp_path, monkeypatch) -> None:
 
     asyncio.run(scenario())
     assert adapter.calls.index("land") < adapter.calls.index("close")
-    assert adapter.calls.count("disarmed") == 1
+    assert adapter.observation().landed_and_disarmed
 
 
 def test_relative_moves_use_measured_heading_and_reject_descent_below_ground(
@@ -344,3 +353,41 @@ def test_adapter_closes_after_telemetry_stream_fails() -> None:
 
     asyncio.run(scenario())
     assert stopped == [True]
+
+
+def test_adapter_checks_armed_landed_and_position_freshness_independently(monkeypatch) -> None:
+    now = 100.0
+    monkeypatch.setattr("flight.px4_offboard_adapter.time.monotonic", lambda: now)
+    adapter = PX4OffboardAdapter()
+    adapter._replace(armed=False, flight_mode="HOLD", north_m=1.0, yaw_rad=0.8)
+    adapter._landed_state = LandedState.ON_GROUND
+    adapter._received_at["landed_state"] = now
+    assert adapter.observation().landed_and_disarmed
+
+    now += 3.0
+    adapter._replace(armed=False, flight_mode="HOLD", north_m=2.0)
+    observed = adapter.observation()
+    assert observed.armed is False
+    assert observed.landed_state is None
+    assert not observed.landed_and_disarmed
+    assert observed.reference is None  # The heading stream is stale.
+
+    adapter._replace(yaw_rad=0.8)
+    adapter._received_at["landed_state"] = now
+    assert adapter.observation().reference.north_m == 2.0
+    assert adapter.observation(since=now + 0.1) == FlightObservation()
+
+
+def test_session_refusing_an_already_armed_vehicle_does_not_land_it(tmp_path) -> None:
+    adapter = FakeAdapter()
+    adapter.measured = replace(adapter.measured, armed=True)
+    adapter.landed_state = LandedState.IN_AIR
+
+    async def scenario() -> None:
+        with pytest.raises(RuntimeError, match="already armed"):
+            async with FlightSession(adapter=adapter, directory=tmp_path):
+                pass
+
+    asyncio.run(scenario())
+    assert {"send", "arm", "land"}.isdisjoint(adapter.calls)
+    assert adapter.calls[-1] == "close"
