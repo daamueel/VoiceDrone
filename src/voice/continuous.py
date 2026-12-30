@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Callable
 import math
 from queue import Empty, Full, Queue
+from threading import Lock
 
 from faster_whisper.vad import get_vad_model
 import numpy as np
@@ -115,7 +116,8 @@ class ContinuousMicrophone:
         self.device = device
         self.detector = detector or UtteranceDetector(max_utterance_s=max_utterance_s)
         self._chunks: Queue[np.ndarray] = Queue(maxsize=512)
-        self._accepting = False
+        self._audio_lock = Lock()
+        self._listening_token: object | None = None
         self._overrun = False
         self._stream: sd.InputStream | None = None
 
@@ -143,15 +145,19 @@ class ContinuousMicrophone:
             self._stream = None
 
     def _on_audio(self, indata: np.ndarray, frames: int, _time: object, status: object) -> None:
-        if not self._accepting:
+        token = self._listening_token
+        if token is None:
             return
-        if status or frames != CHUNK_SAMPLES:
-            self._overrun = True
-            return
-        try:
-            self._chunks.put_nowait(indata[:, 0].copy())
-        except Full:
-            self._overrun = True
+        with self._audio_lock:
+            if token is not self._listening_token:
+                return
+            if status or frames != CHUNK_SAMPLES:
+                self._overrun = True
+                return
+            try:
+                self._chunks.put_nowait(indata[:, 0].copy())
+            except Full:
+                self._overrun = True
 
     def _clear(self) -> None:
         while True:
@@ -163,13 +169,15 @@ class ContinuousMicrophone:
         self.detector.reset()
 
     def pause(self) -> None:
-        self._accepting = False
+        # Finish any active enqueue before draining this listening window.
+        with self._audio_lock:
+            self._listening_token = None
         self._clear()
 
     def resume(self) -> None:
-        self._accepting = False
-        self._clear()
-        self._accepting = True
+        self.pause()
+        with self._audio_lock:
+            self._listening_token = object()
 
     async def next_utterance(
         self, *, key_fn: Callable[[], str | None],

@@ -2,13 +2,17 @@
 
 import asyncio
 from collections.abc import Iterator
+import json
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from control.commands import CircleBehavior, CircleCommand, LandCommand, MoveCommand, MoveDirection, TakeoffCommand
-from control.session import FlightResult
+from control.session import FlightResult, FlightSession
+from test_flight_session import FakeAdapter
+from voice import continuous
 from voice.run_voice import (
     main, preview_transcript, run_voice_preview, run_voice_sitl, show_preview,
 )
@@ -243,8 +247,152 @@ def test_sitl_voice_requires_confirmation_for_each_spoken_command(
     assert any(line.startswith("Confirmation: Transcript") for line in output)
 
 
-def test_supplied_transcript_cannot_enable_sitl_execution(monkeypatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["voicedrone-voice", "--sitl", "--transcript", "takeoff"])
+@pytest.mark.parametrize("transcript", ["takeoff", "mission circle"])
+def test_supplied_transcript_cannot_enable_sitl_execution(monkeypatch, transcript) -> None:
+    monkeypatch.setattr(sys, "argv", ["voicedrone-voice", "--sitl", "--transcript", transcript])
     with pytest.raises(SystemExit) as exit_result:
         main()
     assert exit_result.value.code == 2
+
+
+def test_supplied_mission_transcript_shows_full_plan_without_microphone(monkeypatch, capsys) -> None:
+    transcript = "Mission, circle five meters wide!"
+    monkeypatch.setattr(sys, "argv", ["voicedrone-voice", "--transcript", transcript])
+    monkeypatch.setattr(
+        "voice.run_voice.MicrophoneRecognizer", lambda **_: pytest.fail("microphone opened"),
+    )
+    main()
+
+    output = capsys.readouterr().out
+    assert transcript in output
+    assert "1. Take off to 0.5 m" in output
+    assert "Radius 2.5 m (5.0 m diameter)" in output
+    assert "3. Land and wait for disarm." in output
+    assert "Flight action: none (preview only)" in output
+
+
+@pytest.mark.parametrize("answer", ["N", "y"])
+def test_spoken_mission_shares_confirmation_and_resumes_without_stale_audio(
+    answer, tmp_path, monkeypatch,
+) -> None:
+    mission = "Mission, take off to two meters then circle radius five!"
+    transcripts = (" ", "Hello there", "mission clockwise counterclockwise circle", mission, "status")
+    transcribed = []
+    streams = []
+
+    class InputStream:
+        def __init__(self, *, callback, **_):
+            self.callback = callback
+            self.closed = False
+            streams.append(self)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class Detector:
+        def reset(self):
+            pass
+
+        def push(self, chunk):
+            return chunk
+
+    def feed(sample):
+        audio = np.full((continuous.CHUNK_SAMPLES, 1), sample, dtype=np.float32)
+        streams[0].callback(audio, continuous.CHUNK_SAMPLES, None, None)
+
+    class Microphone(continuous.ContinuousMicrophone):
+        samples = iter(range(len(transcripts)))
+
+        async def next_utterance(self, *, key_fn):
+            sample = next(self.samples, None)
+            if sample is None:
+                return await super().next_utterance(key_fn=lambda: "q")
+            feed(sample)
+            if transcripts[sample] == mission:
+                feed(99)  # Queued before the completed phrase pauses listening.
+            return await super().next_utterance(key_fn=key_fn)
+
+    class Recognizer:
+        def input_device(self):
+            return 1, "Test microphone"
+
+        def open_stream(self, **_):
+            return Microphone(device=1, detector=Detector())
+
+        def transcribe_audio(self, audio):
+            sample = int(audio[0])
+            transcribed.append(sample)
+            assert sample != 99
+            return SimpleNamespace(text=transcripts[sample], rms=0.02, peak=0.2)
+
+    monkeypatch.setattr(continuous.sd, "InputStream", InputStream)
+    adapter = FakeAdapter()
+    send = adapter.send
+    land = adapter.land
+
+    async def send_while_audio_arrives(point):
+        feed(99)
+        await send(point)
+
+    async def land_while_audio_arrives():
+        feed(99)
+        await land()
+
+    async def settle(_adapter, _log, behavior, reference, *_limits):
+        return behavior.point_at(behavior.duration, reference)
+
+    async def circle(_adapter, _log, behavior, reference, *_limits):
+        return behavior.return_point_at(behavior.return_duration, reference)
+
+    monkeypatch.setattr(adapter, "send", send_while_audio_arrives)
+    monkeypatch.setattr(adapter, "land", land_while_audio_arrives)
+    monkeypatch.setattr("control.session.execute_takeoff", settle)
+    monkeypatch.setattr("control.session.execute_centered_circle_behavior", circle)
+
+    output = []
+    prompts = []
+
+    def read(prompt):
+        prompts.append(prompt)
+        if prompt.startswith("Press Enter"):
+            return ""
+        if "entire mission" in prompt:
+            assert {"send", "arm", "land"}.isdisjoint(adapter.calls)
+            preview = output[-1]
+            assert mission in preview
+            assert "1. Take off to 2.0 m" in preview
+            assert "Radius 5.0 m" in preview
+            assert preview.endswith("Planned finish: landed and disarmed")
+            feed(99)  # Audio received during keyboard confirmation.
+            return answer
+        assert prompt.startswith("Type Y to execute, or N to cancel")
+        return "y"
+
+    status = asyncio.run(run_voice_sitl(
+        Recognizer(), input_fn=read, output_fn=output.append, key_fn=lambda: None,
+        session_factory=lambda **kwargs: FlightSession(adapter=adapter, directory=tmp_path, **kwargs),
+    ))
+
+    assert status == 0
+    assert len(prompts) == 3  # Start listening, one mission confirmation, then status.
+    assert transcribed == list(range(len(transcripts)))
+    assert streams[0].closed
+    accepted = answer == "y"
+    assert adapter.calls.count("arm") == adapter.calls.count("land") == int(accepted)
+    if not accepted:
+        assert "send" not in adapter.calls
+    record_file = next(tmp_path.glob("control_*_voice.jsonl"))
+    records = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["text"] for r in records if r["event"] == "voice_transcript"] == list(transcripts[1:])
+    assert [r["text"] for r in records if r["event"] == "rejected"] == list(transcripts[1:3])
+    confirmations = [r for r in records if r["event"] == "mission_confirmation"]
+    assert [(r["input_type"], r["accepted"]) for r in confirmations] == [("voice", accepted)]
+    finished = next(r for r in records if r["event"] == "mission_finished")
+    assert finished["status"] == ("completed" if accepted else "skipped")
+    assert finished["final_state"]["armed"] is False

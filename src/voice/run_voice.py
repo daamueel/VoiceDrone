@@ -1,4 +1,4 @@
-"""Preview speech, or confirm each spoken command for PX4 Gazebo SITL."""
+"""Preview speech, or confirm spoken commands and missions for PX4 Gazebo SITL."""
 
 import argparse
 import asyncio
@@ -11,9 +11,11 @@ from control.commands import (
     StatusCommand, TakeoffCommand,
     MoveCommand, MoveDirection,
 )
-from control.parser import CommandParseError, parse_command
+from control.mission_plan import build_mission_plan, format_mission_plan
+from control.mission_request import MissionRequest
+from control.parser import CommandParseError, parse_operator_input
 from control.run_keyboard import (
-    _console_key, _read_sitl_input, command_name, effective_parameters,
+    _console_key, _read_sitl_input, command_name, confirm_sitl_mission, effective_parameters,
     execute_with_land_hotkey,
 )
 
@@ -26,22 +28,32 @@ class VoicePreview:
     transcript: str
     command: Command | None = None
     rejection: str | None = None
+    mission: MissionRequest | None = None
 
 
 def preview_transcript(transcript: str) -> VoicePreview:
-    """Use the keyboard parser unchanged; never execute the parsed command."""
+    """Interpret a completed transcript using the shared operator parser."""
 
     try:
-        command = parse_command(transcript)
+        request = parse_operator_input(transcript)
     except CommandParseError as error:
         return VoicePreview(transcript, rejection=str(error))
-    return VoicePreview(transcript, command=command)
+    if isinstance(request, MissionRequest):
+        return VoicePreview(transcript, mission=request)
+    return VoicePreview(transcript, command=request)
 
 
 def show_preview(
     preview: VoicePreview, *, execution_enabled: bool = False,
     output_fn: Callable[[str], None] = print,
 ) -> None:
+    if preview.mission is not None:
+        output_fn(format_mission_plan(build_mission_plan(preview.mission)))
+        output_fn(
+            "Flight action: none yet; keyboard confirmation required" if execution_enabled
+            else "Flight action: none (preview only)"
+        )
+        return
     output_fn(f"Transcript: {preview.transcript or '<none>'}")
     if preview.rejection is not None:
         output_fn(f"Rejected: {preview.rejection}")
@@ -170,7 +182,7 @@ async def run_voice_sitl(
     key_fn: Callable[[], str | None] = _console_key,
     session_factory: Callable[..., object] | None = None,
 ) -> int:
-    """Use the shared flight session only after typed Y for each voice command."""
+    """Use the shared flight session after keyboard confirmation."""
 
     from control.session import CommandRejected, FlightSession
 
@@ -182,7 +194,8 @@ async def run_voice_sitl(
         output_fn(f"Telemetry CSV: {session.log.path}")
         output_fn(f"Command record: {session.record_path}")
         output_fn("Each spoken command requires typed Y before execution.")
-        output_fn("During a maneuver, press L without Enter to land immediately.")
+        output_fn("A spoken mission requires one typed Y for the entire plan.")
+        output_fn("During a maneuver or mission, press L without Enter to land immediately.")
         if not await _start_listening(input_fn, output_fn):
             return 0
         with recognizer.open_stream(max_utterance_s=max_utterance_s) as microphone:
@@ -197,16 +210,22 @@ async def run_voice_sitl(
                         continue
                     session.record_voice_transcript(result.text)
                     preview = preview_transcript(result.text)
-                    if preview.command is None:
-                        session.record_rejection(
-                            result.text, preview.rejection or "unknown"
-                        )
+                    if preview.rejection is not None:
+                        session.record_rejection(result.text, preview.rejection)
                         output_fn(f"Ignored transcript: {result.text}")
                         continue
 
                     output_fn(
                         f"Input level: RMS={result.rms:.6f}, peak={result.peak:.6f}"
                     )
+                    if preview.mission is not None:
+                        await confirm_sitl_mission(
+                            session, build_mission_plan(preview.mission, vehicle_id=session.vehicle_id),
+                            input_fn=input_fn, output_fn=output_fn, key_fn=key_fn,
+                        )
+                        continue
+
+                    assert preview.command is not None
                     show_preview(preview, execution_enabled=True, output_fn=output_fn)
                     answer = await _read_sitl_input(
                         input_fn, "Type Y to execute, or N to cancel: ",
@@ -221,7 +240,7 @@ async def run_voice_sitl(
                     try:
                         if isinstance(preview.command, (TakeoffCommand, CircleCommand, MoveCommand)):
                             flight_result = await execute_with_land_hotkey(
-                                session, preview.command, output_fn=output_fn
+                                session, preview.command, output_fn=output_fn, key_fn=key_fn,
                             )
                         else:
                             flight_result = await session.execute(preview.command)
@@ -274,7 +293,7 @@ def main() -> None:
         )
     except asyncio.CancelledError as error:
         print(f"SITL session interrupted: {error}")
-        print("Landing and disarm could not be confirmed. Check PX4 SITL status.")
+        print("Check PX4 SITL status and the command record before another flight.")
         status = 1
     except KeyboardInterrupt:
         print("Cancelled; closing the SITL session if open.")

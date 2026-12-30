@@ -14,7 +14,7 @@ SAMPLE_RATE = 16_000
 DEFAULT_MODEL_NAME = "small.en"
 SUPPORTED_MODELS = ("base.en", "small.en")
 COMMAND_HOTWORDS = (
-    "takeoff, take off, circle, radius, clockwise, counterclockwise, "
+    "mission, takeoff, take off, circle, radius, clockwise, counterclockwise, "
     "centripetal, fixed yaw, side, land, up, down, forward, backward, left, right"
 )
 
