@@ -36,29 +36,23 @@ yet been flight-tested in live Gazebo. The current `circle` centers on the
 vehicle's airborne starting position; it cannot yet locate or circle a person.
 The current x500 setup has no camera workflow or obstacle-aware planner.
 
-## Milestone 2 — single-drone mission planning in SITL (next)
+## Milestone 2 — single-drone mission planning in SITL (complete)
 
-Build a deterministic `MissionRequest` → `MissionPlan` → `MissionExecutor`
-pipeline on top of the existing commands and flight session. One confirmed
-request should be able to produce a complete takeoff → maneuver → land plan
-from either keyboard text or a completed speech transcript. Start with the
-existing circle behavior, whose known center is the measured airborne start
-in the flat Gazebo world. Preview the entire step order and effective values
-before execution, including where the
-circle is centered and whether the drone remains airborne between steps.
+The `MissionRequest` → `MissionPlan` → `MissionExecutor` pipeline supports one
+confirmed takeoff → inward-facing circle → land mission from keyboard text or
+a completed microphone transcript. The preview shows the effective values and
+state transitions. The circle center comes from the measured airborne position
+after takeoff settles. The executor checks fresh telemetry before each step
+and records the observed result.
 
-The executor should check measured state before every step, record planned and
-actual outcomes, and use the existing immediate-land and connection-loss
-safeguards. Rejection or interruption must have an explicit final vehicle
-state. Keep individual commands usable. Do not claim to understand `me`,
-follow a car, record video, or avoid obstacles until those capabilities exist.
+One typed and one microphone mission completed in visible Gazebo x500. Testing
+with fake adapters covered changed starting state, failed steps, immediate
+landing, cancellation, and link loss. Parser tests covered invalid requests.
+The [run evidence](setup.md#verified-typed-and-spoken-missions) distinguishes
+these tests from live observations. The clear simulated area is an assumption
+of the current planner.
 
-The first proof is a complete, user-confirmed mission in Gazebo plus tests for
-invalid requests, wrong starting state, cancellation, and a failed step. This
-milestone establishes the plan format and event stream that the UI and later
-perception components will use.
-
-## Milestone 3 — small operator UI in this repository
+## Milestone 3 — small operator UI in this repository (next)
 
 After the mission format is stable, add a focused UI for testing and oversight:
 transcript, parsed request, full plan, confirmation, measured vehicle state,
@@ -75,6 +69,13 @@ occlusion cases. Add obstacle data, route constraints, and a planner that can
 change viewpoints, hold, replan, or land when evidence is inadequate. Compare
 each addition with deterministic baseline missions. Computer vision and
 conventional planning come before any optional reinforcement learning.
+
+Revisit the required `mission` prefix after obstacle-aware planning has been
+demonstrated in Gazebo. First check clearance for takeoff, entry, orbit,
+return, and landing. Then test how the planner responds when perception is
+uncertain or a route becomes blocked. A future mission mode can accept requests
+without a prefix and ask for clarification when a phrase could also mean an
+individual maneuver. `circle radius five` currently means an airborne maneuver.
 
 This milestone is complete when one drone can finish a measurable mission,
 report why it changed course, and handle at least one target-loss or blocked-

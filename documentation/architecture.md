@@ -50,24 +50,41 @@ The implementation uses these small components:
   transcription, and the confirmed voice interface.
 - `src/cv` and `src/rl`: importable placeholders for later work.
 
-## Planned mission boundary
+## Mission boundary
 
-The next layer will separate a user request, an inspectable mission plan, and
-its execution. A deterministic planner will turn a supported request into
-ordered, validated steps using the existing command types. The executor will
-run those steps through `FlightSession`, check fresh measured state at each
-transition, and record planned and observed outcomes. One user confirmation
-will authorize the displayed plan as a whole; direct landing and link-loss
-handling must remain available throughout execution.
+1. `control.parser.parse_operator_input` uses the normalized `mission` prefix
+   to select the mission grammar. `MissionRequest` in `mission_request.py`
+   preserves the input text and holds validated takeoff and circle commands.
+2. `mission_plan.py` constructs an immutable `MissionPlan` with ordered
+   takeoff, centered inward-facing circle, and land commands. Each step names
+   its required starting and expected ending state. The plan also names the
+   vehicle (`sitl-x500` for the current session) and gives the circle center
+   reference. Formatting uses the same effective parameters as execution.
+   Parsing and planning have no simulator or microphone dependencies.
+3. The keyboard and microphone interfaces use `confirm_sitl_mission` from
+   `run_keyboard.py`. It shows the original request or transcript and the
+   whole plan, checks the starting state, then asks for one keyboard
+   confirmation. The keyboard dry run uses simulated state and the same plan.
+4. `MissionExecutor` in `mission_executor.py` checks that the confirmed plan
+   still matches the request and vehicle. It checks fresh observations before
+   each step and runs the existing commands through one `FlightSession`. The
+   takeoff step also checks ground and armed state again before arming. The
+   circle requires armed, airborne, and Offboard state. Its center is the
+   measured NED position after takeoff settles, and that same position is
+   recorded when the circle starts.
 
-The first mission uses one drone and a known circle center at the measured
-airborne start. It will not infer the location of a person or command a camera.
-The plan and event records should carry an explicit vehicle ID for later
-multi-drone use, without adding fleet coordination to the single-drone
-milestone. A small operator UI will consume these same plan and event records
-after the format is stable; the CLI remains supported. Camera perception,
-target uncertainty, obstacle mapping, and adaptive path planning follow in
-separate milestones. See [the roadmap](roadmap.md).
+The adapter tracks armed, landed, flight mode, position, and heading telemetry
+separately. Mission checks wait briefly for new observations and treat missing
+or stale fields as unknown. `FlightSession` coordinates one landing attempt
+per flight across normal landing, an `L` intervention, mission failure,
+cancellation, and shutdown. Landing completes when PX4 reports on ground and
+disarmed. Link loss keeps the onboard PX4 failsafe in effect and leaves the
+final observed state unknown where telemetry is unavailable. An admission
+rejection leaves the existing flight state alone.
+
+The single vehicle ID and mission event format give the future operator UI a
+way to display the plan and observed progress. See the [roadmap](roadmap.md)
+for perception and adaptive planning.
 
 ## Local frame conventions
 
@@ -180,10 +197,10 @@ vehicle's current position. The circle still neither takes off nor lands. Once
 circle closure and radial return have settled, the runner invokes landing as a
 separate action.
 
-Interactive keyboard text and voice transcripts instead pass through the same
-`control.parser.parse_command` function. It produces `TakeoffCommand`,
-`CircleCommand`, `MoveCommand`, `LandCommand`, and non-flight commands with
-validated values.
+For individual keyboard commands and voice transcripts,
+`control.parser.parse_operator_input` uses the same parsing rules as
+`parse_command`. It produces `TakeoffCommand`, `CircleCommand`, `MoveCommand`,
+`LandCommand`, and non-flight commands with validated values.
 `FlightSession` owns one MAVSDK connection, enforces landed/airborne command
 order, records command events, and attempts landing on cancellation, failure,
 disconnect, or exit. Spoken commands require a keyboard `Y` confirmation
@@ -196,8 +213,9 @@ after 0.72 s of silence. Only then does the local CPU `small.en` Whisper model
 transcribe the whole phrase. The parser sees only complete transcripts; the
 microphone discards audio during transcription, confirmation, and execution.
 No application-level ASR confidence cutoff is used. `Q` stops listening, and
-`L` remains the immediate land key during a maneuver. Audio stays in memory
-and is discarded after transcription.
+`L` remains the immediate land key during a maneuver or mission. Audio stays
+in memory and is discarded after transcription. The microphone starts the
+next listening window with an empty buffer.
 
 A separate SITL session manager can later launch PX4/Gazebo in WSL, wait for a
 ready state, configure the Windows MAVLink route, execute one or more registry
@@ -206,15 +224,20 @@ orchestration remains separate from trajectory generation and flight safety.
 
 ## Telemetry artifacts
 
-SITL runs will write generated artifacts under `logs/` using one shared UTC
-timestamp and test name:
+SITL runs write generated artifacts under `logs/`. The trajectory CSV and
+path plot share a filename stem. Interactive sessions also write a command
+record with the input type in its name.
 
 ```text
 sitl_<UTC-timestamp>_<test>.csv
 sitl_<UTC-timestamp>_<test>_ne.png
+control_<UTC-timestamp>_<keyboard-or-voice>.jsonl
 ```
 
-Where available, CSV logs will contain commanded and measured NED position and
-velocity, yaw, yaw rate, UTC timestamp, trajectory time, flight mode, and armed
-state. Analysis will assess radius, speed, angular velocity, altitude, and yaw
-behavior.
+The CSV contains commanded and measured NED position and velocity, yaw, yaw
+rate, timestamps, flight mode, and armed state. The plot separates radial
+entry, orbit, endpoint hold, return, and landing. Mission JSONL events carry a
+mission ID and vehicle ID. They record the source text and artifact paths,
+plan and effective parameters, confirmation, observed step boundaries,
+measured circle center, errors and interventions, and final observed state.
+Missing final values appear as `null`. Generated logs and plots are ignored by Git.

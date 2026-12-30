@@ -104,10 +104,46 @@ named `control_<UTC-timestamp>_voice.jsonl`; raw audio is not saved.
 On 2026-11-11, a live disarmed Gazebo x500 connection passed the SITL check.
 A simulated `takeoff` transcript was displayed but given no keyboard
 confirmation. The voice record logged `accepted: false`, had no requested
-flight command, and PX4 remained disarmed. Actual spoken flight execution is
-reserved for step 9.
+flight command, and PX4 remained disarmed.
 
-## Spoken takeoff, circle, and land (step 9)
+## Spoken circle missions
+
+After starting visible x500 SITL and routing telemetry to Windows, open an
+interactive Windows console and run `voicedrone-voice --sitl --device 1`. If the
+input device index has changed, use `python -X utf8 -m sounddevice` to list devices.
+
+1. Press Enter once to start the microphone listener. Say the full request in
+   one phrase, for example `mission takeoff to two meters then circle radius five`.
+2. Pause after speaking. Speech activity detection closes the phrase after
+   about 0.72 seconds of quiet. Whisper transcribes the phrase and the same
+   parser used for typed input checks the transcript. Blank, unrelated, and
+   ambiguous phrases trigger no flight action.
+3. Check the displayed transcript, altitude, radius, direction, and all three
+   steps. The vehicle must be landed and disarmed. Type `Y` or `y` and press
+   Enter once for the entire mission. Any other response skips it. A transcript
+   of `circle radius five` without `mission` requests a single airborne circle.
+4. Use `L` without Enter to request landing during the mission. The microphone
+   discards audio during confirmation and execution, then resumes with an empty
+   buffer. Press `Q` while listening to end the session.
+
+Speech activity detection estimates whether the input contains speech. It has
+no speaker identification, and Whisper can mishear words or numbers. Review the
+transcript and effective plan on every run. The JSONL record saves the
+transcript and the mission outcome. Raw microphone audio stays in memory.
+
+For a preview without a microphone or PX4, use:
+
+```powershell
+voicedrone-voice --transcript "Mission, circle five meters wide!"
+```
+
+The live microphone run produced `mission, takeoff to 2 meters, then circle,
+radius 5`. One keyboard confirmation authorized that whole plan. Gazebo and
+PX4 telemetry showed a circle, return, touchdown, and disarm. The listener
+resumed after landing and exited on `Q`. The path measurements and artifact
+names are listed in [Setup](setup.md#verified-typed-and-spoken-missions).
+
+## Historical spoken takeoff, circle, and land (separate commands)
 
 On 2026-11-11 (Pacific time), PX4 v1.17.0/Gazebo x500 completed a real
 microphone sequence with separate spoken commands. The user typed `YES` in the

@@ -209,17 +209,86 @@ voicedrone-control --sitl
 voicedrone-voice --sitl --device 1
 ```
 
-The keyboard controller accepts typed commands immediately. The voice
+The keyboard controller accepts individual commands immediately. The voice
 controller asks for Enter once, then keeps the microphone open and transcribes
-each completed phrase. It previews the transcript and full action and requires
-`Y` or `y` before execution; `N` or `n` skips it. `Q` stops listening, and `L`
-lands immediately during a takeoff or circle maneuver. The voice CLI is gated
-to the verified Gazebo x500 SITL configuration. See `voice_control.md` for
-phrase examples, diameter wording, and microphone options.
+each completed phrase. A typed or spoken request beginning with `mission`
+shows the full plan and requires fresh landed and disarmed telemetry. Use an
+interactive Windows console to type `Y` or `y`, followed by Enter, once for
+the whole mission. Any other response skips it. The executor checks state
+again before arming. `L` without Enter requests immediate landing during an
+active step. `Q` stops listening after the mission. See [Voice control](voice_control.md#spoken-circle-missions).
 
 The session configures PX4 `COM_OBL_RC_ACT=4` and `NAV_DLL_ACT=3` to Land before
 arming. After the drone is disarmed and the session closes, restore the prior
 parameter values at `pxh>` if needed, save, and use the shutdown sequence above.
+
+## Verify the mission without flying
+
+Run `voicedrone-control` without `--sitl` and type
+`mission takeoff to two meters then circle radius five`. The preview shows
+the full plan. Try `N` to skip or `Y` to simulate it. To preview a supplied
+transcript without opening the microphone, run:
+
+```powershell
+voicedrone-voice --transcript "mission takeoff to two meters then circle radius five"
+```
+
+Run the full suite in the Windows `voicedrone` environment:
+
+```powershell
+python -m pytest -q
+```
+
+The milestone review passed 315 tests. `test_mission_request.py` and
+`test_mission_plan.py` exercise parsing and planning without PX4 or a
+microphone. `test_mission_executor.py` uses a fake adapter to exercise refreshed
+telemetry, state changes, failure, cancellation, `L`, and link loss. The
+keyboard and voice tests cover confirmation and discarded microphone audio.
+
+## Verified typed and spoken missions
+
+The two runs below were recorded on 2026-12-30 UTC with PX4 v1.17.0 and
+Gazebo Sim 8.15.0. Both used one visible x500 in the clear `default` world.
+The typed request was `mission takeoff to two meters then circle radius five`.
+The microphone transcript was `mission, takeoff to 2 meters, then circle,
+radius 5`. One keyboard `Y` followed the complete preview in each run. The
+command records show an armed and airborne vehicle at the circle step and an
+on-ground, disarmed vehicle at mission completion. Gazebo model poses showed
+the vehicle airborne and then at ground height. PX4 reported `Disarmed by landing`.
+
+| Measurement | Typed | Microphone |
+| --- | ---: | ---: |
+| Measured climb at takeoff handoff (m) | 1.851 | 1.841 |
+| Measured circle center N, E, D (m) | −0.002, −0.030, −1.905 | 0.032, 0.010, −1.903 |
+| Mean radius (m) | 4.991 | 4.993 |
+| Radius RMSE (m) | 0.021 | 0.021 |
+| Mean horizontal speed during orbit (m/s) | 0.943 | 0.965 |
+| Mean inward heading error (degrees) | 7.3 | 7.4 |
+| Gap between first and last measured orbit samples (m) | 1.065 | 1.043 |
+| Error to the commanded endpoint after the hold (m) | 0.122 | 0.144 |
+| Return error from circle center (m) | 0.133 | 0.118 |
+| Touchdown offset from circle center (m) | 0.074 | 0.070 |
+
+The target climb was 2.0 m. Both handoffs were within the configured 0.25 m
+height tolerance. After each timed orbit, the endpoint hold gave the vehicle
+time to settle on the circumference before the radial return. The return
+accepted up to 0.15 m horizontal error. Landing completion used touchdown and
+disarm telemetry. The reported touchdown distances describe these two runs.
+
+The local artifacts are Git-ignored. Use the paths printed by the controller
+for a new run. Generate the north/east plot from its telemetry CSV with
+`python -m flight.analyze_sitl "logs\<telemetry-file>.csv"`.
+
+| Input | Command record in `logs/` | CSV and `_ne.png` filename stem in `logs/` |
+| --- | --- | --- |
+| Typed | `control_20261230T041252465244Z_keyboard.jsonl` | `sitl_20261230T041252Z_control_20261230T041252465244Z` |
+| Microphone | `control_20261230T213937422304Z_voice.jsonl` | `sitl_20261230T213937Z_control_20261230T213937422304Z` |
+
+**VERIFIED** in these live runs were the displayed plans, keyboard confirmation,
+takeoff, inward-facing orbit, closure, return, landing, disarm, and shutdown.
+The voice listener also handled `Q` after completing the mission.
+**NOT TESTED** in these live runs were `L` intervention and loss of the MAVSDK
+link during a mission. Those mission paths have fake-adapter tests.
 
 ## Verified takeoff run
 
