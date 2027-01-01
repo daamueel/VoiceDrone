@@ -1,6 +1,6 @@
 # VoiceDrone architecture
 
-## Milestone 1 boundary
+## Flight and control boundaries
 
 Trajectory generation is pure Python. It accepts explicit trajectory time and
 state and returns setpoints without importing PX4, MAVSDK, Gazebo, threading,
@@ -8,8 +8,9 @@ or wall-clock APIs. This keeps takeoff, circle geometry, completion, and frame
 conversions deterministic and unit-testable.
 
 A single PX4/MAVSDK adapter translates trajectory setpoints into offboard
-commands and exposes measured vehicle state. The SITL runner owns connection,
-arming, action order, logging, error handling, and safe shutdown. In particular:
+commands and exposes measured vehicle state. The standalone SITL runner owns
+its test flights. `FlightSession` owns the interactive connection, action
+order, logging, error handling, and safe shutdown.
 
 - `Takeoff` climbs but does not select a later maneuver.
 - `CircleSide`, `CircleCentripetal`, and `Circle` assume the vehicle is airborne
@@ -108,10 +109,6 @@ reported valid local position before flight, measured altitude must remain
 within 0.25 m, and absolute vertical speed must remain at or below 0.2 m/s for
 one continuous second. Circle setup takeoff uses the same settling criteria.
 
-Any NED velocity converted to body FRD uses forward, right, down axes and the
-vehicle's measured yaw. The conversion will be unit-tested at headings
-`0`, `+pi/2`, `-pi/2`, and `pi`.
-
 ## Circle definition and safe entry
 
 For circle centre `(Nc, Ec)`, radius `R`, phase `phase`, and trajectory time
@@ -176,14 +173,11 @@ landing action. Return time is separate from circle duration. `CircleSide`
 does not have this return because its airborne start is already on the
 circumference.
 
-The verified side circle uses radius 10 m and angular velocity 0.1 rad/s. The
-verified centered circles use radius 5 m and angular velocity 0.2 rad/s. All
-use 1 m/s tangential speed and one commanded revolution. After the revolution,
-the runner holds its final setpoint until measured endpoint error is at most
-0.15 m and horizontal speed at most 0.2 m/s for 0.5 s. This closure time is
-separate from circular-motion duration. The earlier centered-circle run had a
-1.06 m measured start/end gap because it landed immediately at commanded
-completion; its commanded path was a full circle.
+After the timed revolution ends, the runner holds its final point on the
+circumference until measured endpoint error is at most 0.15 m and horizontal
+speed is at most 0.2 m/s for 0.5 s. This lets the vehicle catch up and settle
+before the next action. Closure time is separate from orbit time. Measured
+results and earlier runs are in [Verification](verification.md#historical-trajectory-runs).
 
 ## Shared command interfaces
 

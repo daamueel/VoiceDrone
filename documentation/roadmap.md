@@ -20,21 +20,13 @@ the quality of a specific customer's result, rather than voice control or a
 second aircraft by themselves. For context, see [DJI FlightHub 2 Copilot](https://fh.dji.com/user-manual/en/copilot-assistant/copilot-remote-control.html)
 and its [multi-drone relay feature](https://fh.dji.com/user-manual/en/real-time-project-information/relay-task.html).
 
-## Completed foundation
+## Milestone 1 — flight and control foundation (complete)
 
-- [x] Verify Windows/WSL2, PX4, Gazebo, MAVSDK, telemetry, and the x500 SITL.
-- [x] Implement deterministic takeoff, inward-facing and fixed-yaw circles,
-      relative movements, and landing with one PX4 adapter.
-- [x] Share a validated parser and persistent flight session across keyboard
-      and local speech input.
-- [x] Add continuous Silero VAD listening, phrase-level transcription, Y/N
-      confirmation, logs, immediate landing, and link-loss handling.
-- [x] Fly the spoken takeoff, circle, and land sequence in visible Gazebo.
-
-The later relative movements have automated and dry-run checks, but have not
-yet been flight-tested in live Gazebo. The current `circle` centers on the
-vehicle's airborne starting position; it cannot yet locate or circle a person.
-The current x500 setup has no camera workflow or obstacle-aware planner.
+One PX4 adapter supports takeoff, circles, relative moves, and landing.
+Keyboard and local speech share a parser and persistent flight session.
+Verification covered independent trajectory flights and confirmed voice
+commands with the Gazebo window open. Relative moves have automated and
+dry-run coverage. Earlier reports are in [Verification](verification.md).
 
 ## Milestone 2 — single-drone mission planning in SITL (complete)
 
@@ -48,7 +40,7 @@ and records the observed result.
 One typed and one microphone mission completed in visible Gazebo x500. Testing
 with fake adapters covered changed starting state, failed steps, immediate
 landing, cancellation, and link loss. Parser tests covered invalid requests.
-The [run evidence](setup.md#verified-typed-and-spoken-missions) distinguishes
+The [run evidence](verification.md#verified-typed-and-spoken-missions) distinguishes
 these tests from live observations. The clear simulated area is an assumption
 of the current planner.
 
